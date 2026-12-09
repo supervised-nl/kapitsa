@@ -270,6 +270,8 @@ class DFlash2 {
   // proposals verified per cycle: NI_KFLASH_VERIFY (1..block - 1), or NI_KFLASH_CAP=<n> (the F74 depth cap, which
   // also keeps the chain; only a genuine cap below the full depth engages), default block() - 1
   int verify_depth() const { return vdepth_; }
+  // NI_KFLASH_CHAIN: a chain MoE target picks its depth by expected tokens per ms (the engine's dual drafting reads it)
+  bool chain_best() const { return chain_best_; }
   // dynamic verify depth threshold (dfl_depth; MoE targets only): 0.5 by default, NI_KFLASH_DYN=tau, 0 = off
   float dyn_tau() const { return dyn_tau_; }
   // sampled cycles verify with row-independent MoE numerics (Qwen35::set_verify_moe_exact)

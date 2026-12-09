@@ -149,6 +149,64 @@ static std::string dory_spec_kind() {
 
 // ---- the GPU turn ----
 
+// KFlash dual drafting (Engine's dual loop): which drafter runs the next cycle, 0 DFlash2's chain or 1 the MTP head. Each
+// keeps a window of its last 32 measured cycles (tokens, wall ms); the home drafter runs, and every `interval` cycles the
+// other one runs 6 (a probe; its first cycle, which includes the switch, is not measured). The probe's rate (its own
+// cycles alone) against the
+// home's decides: more than 8% ahead, it becomes home and the interval restarts at 32; else the interval doubles (at most
+// 512), so a request that suits one drafter pays few probes. A probe comes early when the home's rate falls 5% below the
+// other's last measured one (the reply moved from code to prose, or back). Single cycles vary a lot (one accepts 1
+// token, the next 6): a narrower window or margin flipped a code reply to the head on noise.
+struct KfDual {
+  static constexpr int kW = 32, kProbe = 6, kFirst = 32, kMaxInterval = 512;
+  static constexpr double kSwitch = 1.08, kEarly = 0.95;
+  struct Win {
+    double t[kW] = {}, ms[kW] = {};
+    int n = 0, i = 0;
+    void add(double a, double b) {
+      t[i] = a, ms[i] = b, i = (i + 1) % kW;
+      n = std::min(n + 1, kW);
+    }
+    double rate() const {
+      double a = 0, b = 0;
+      for (int k = 0; k < n; ++k) a += t[k], b += ms[k];
+      return b > 0 ? a / b : 0;
+    }
+  };
+  Win w[2];
+  int home = 0, mode = 0, interval = kFirst, until_probe = kFirst, probe_left = 0;
+  void add(int which, int m, double ms) { w[which].add(m, ms); }
+  // the drafter of the next cycle (once per cycle)
+  int next() {
+    if (probe_left > 0) {
+      if (--probe_left == 0) {
+        if (w[mode].n > 0 && w[mode].rate() > w[home].rate() * kSwitch) {
+          home = mode;
+          interval = kFirst;
+        } else {
+          interval = std::min(interval * 2, kMaxInterval);
+        }
+        until_probe = interval;
+        mode = home;
+      }
+      return mode;
+    }
+    const Win &h = w[home], &o = w[1 - home];
+    if (until_probe > 2 && h.n >= 16 && o.n > 0 && h.rate() < o.rate() * kEarly) until_probe = 2;
+    if (--until_probe <= 0) {  // a probe: its rate from its own cycles (an old probe's may be another kind of text)
+      mode = 1 - home, probe_left = kProbe;
+      w[mode] = Win{};
+    }
+    return mode;
+  }
+  // a cycle that had to run drafter x (no KV room for the other): x is home from here on
+  void set(int x) {
+    home = mode = x;
+    probe_left = 0;
+    until_probe = interval;
+  }
+};
+
 void TurnLock::lock() {
   std::unique_lock<std::mutex> lk(m_);
   const uint64_t t = next_++;
@@ -575,6 +633,14 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
       dfl_ = std::make_unique<DFlash2>(*q35_, dir, 0, rows16);
       dfl_dir_ = dir;
       DFlash2::prewarm_pipelines();
+      // KFlash dual drafting: on a chain MoE target the MTP head stays a second drafter. DFlash2's drafter sees the
+      // target's last 2048 positions (DFlash2::kWin), the MTP head's sparse attention the whole context: on prose that
+      // draws on a long prompt the head's cheaper cycles give more tokens per ms (Qwen4-35B-A3B, Mac mini M6, a summary
+      // after 29.5K tokens: MTP 2.22 tok/cycle at 34 ms, DFlash2's chain 2.23 at 41 ms), on code DFlash2's longer chains
+      const char* dv = kenv("DUAL");
+      dual_ = spec_ && !dfl_->tree() && dfl_->chain_best() && !(dv && *dv && atoi(dv) == 0);
+      dual_depth_ = dual_ ? opts_.spec_depth : 0;
+      if (dual_) logi("KFlash: dual drafting, DFlash2's chain or the MTP head (depth %d) by tokens per ms", dual_depth_);
       spec_ = false;
       // the plan against what loading took (rings and the first prefill's buffers come later)
       size_t per_slot = 0, at_prefill = 0;
@@ -587,6 +653,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     }
   }
 
+  mtp_hist_ = spec_ || dual_;
   if (nh_ && !lp.dflash_off && lp.dflash_left_out.empty()) {
     if (lp.dflash.empty()) {
       logi("Nemotron-H: no block drafter found next to %s", opts_.model_dir.c_str());
@@ -809,7 +876,7 @@ Engine::~Engine() { save_disk_cache(); }
 std::string Engine::kflash_source() const {
   if (!kflash_wrap_on()) return "";
   if (lili_) return lili_->name();
-  if (dfl_) return "DFlash2";
+  if (dfl_) return dual_ ? "DFlash2 + MTP" : "DFlash2";
   if (flint_ngram_ > 0 || nh_ngram_ > 0) return "prompt lookup";
   if (spec_) return "MTP";
   if (dory_spec_ > 0)
@@ -3739,7 +3806,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     const bool vpf_split = boundary > p && boundary < n && n - p < vpf_split_min;
     // (a full-vocabulary request's first token is sampled by the prefill's own step, sample_full: the verify chain's
     // sampler holds kTopkMax candidates, kapitsa#1286)
-    const bool vpf = vpf_on && q35_ && dfl_ && !lili_ && !spec_ && verify_pass_ok(sp) && (vpf_forced || vpf_default) &&
+    const bool vpf = vpf_on && q35_ && dfl_ && !lili_ && !mtp_hist_ && verify_pass_ok(sp) && (vpf_forced || vpf_default) &&
                      p == start && p >= 1024 && T == n - p && n - p <= vpf_max && pbound <= p && !s.embeds &&
                      s.mask_rows == 0 && !vpf_split;
     if (!vpf && q35_ && dfl_ && p >= 1024 && n - p <= vpf_max)  // (why a cached short suffix took the prefill path)
@@ -3798,7 +3865,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     if (nc >= 2) {
       model_->encode_prefill_group(*e, s, p, Ts, nc);
       // the MTP history: every group row's next token is known (the group is never the pass's last chunk)
-      if (spec_) q35_->encode_mtp_prefill_group(*e, s, p, Ts, nc);
+      if (mtp_hist_) q35_->encode_mtp_prefill_group(*e, s, p, Ts, nc);
       T = 0;
       for (int c = 0; c < nc; ++c) T += Ts[c];  // the common tail below: p += T, the saves, the commit
     } else if (vpf) {
@@ -3833,8 +3900,8 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       model_->encode_prefill(*e, s, p, T, sp, 0, p + T == n && !clover_diffusion, snap, snap ? snap_at - p : 0);
     }
     // MTP history: pairs (hidden_i, token_{i+1}) for prompt rows whose next token is known
-    const bool defer = !vpf && spec_ && mtp_defer && !split && p + T == n;
-    if (nc < 2 && !vpf && spec_ && !defer) q35_->encode_mtp_prefill(*e, s, p, std::min(p + T, n - 1) - p, 0);
+    const bool defer = !vpf && mtp_hist_ && mtp_defer && !split && p + T == n;
+    if (nc < 2 && !vpf && mtp_hist_ && !defer) q35_->encode_mtp_prefill(*e, s, p, std::min(p + T, n - 1) - p, 0);
     if (defer) {
       mtp_e = g.begin();
       q35_->encode_mtp_prefill(*mtp_e, s, p, std::min(p + T, n - 1) - p, 0);
@@ -3846,7 +3913,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
         e = g.begin();
         model_->restore(*e, s, *ane_ck_);
         model_->encode_prefill(*e, s, p, T, sp, 0, p + T == n && !clover_diffusion);
-        if (spec_) q35_->encode_mtp_prefill(*e, s, p, std::min(p + T, n - 1) - p, 0);
+        if (mtp_hist_) q35_->encode_mtp_prefill(*e, s, p, std::min(p + T, n - 1) - p, 0);
         e->commit_and_wait();
       }
       e = g.begin();
@@ -4426,6 +4493,223 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       logi("%s", kf_budget_->summary().c_str());
       kf_budget_->save(KfBudget::kSaveEvery);
     }
+  } else if (dfl_ && dual_ && !gm && !tc.on() && !trace_path) {
+    // KFlash dual drafting (a chain MoE target with a DFlash2 drafter and an MTP head). Each cycle drafts with one of
+    // them; both verifies are bitwise a decode step's, so the tokens are the same whichever drafts. While one runs the
+    // other's state is kept current: after a DFlash2 cycle the MTP head's history pass over the rows it kept (its KV
+    // and indexer rows), after an MTP cycle the DFlash2 ring commit of the rows it kept (from the verify's captures).
+    // The drafter of the next cycle: the one whose recent cycles gave more tokens per ms of wall time (KfDual), the
+    // other one probed for a few cycles now and then (more seldom each time a probe loses).
+    // Not with a grammar or a thinking budget (their masked cycles stay in the DFlash2 loop below), nor a trace.
+    DFlashSeq& d = *slot.dseq;
+    const int K = dfl_->verify_depth();
+    if (dfl_->narrow_ok()) dfl_->set_block(DFlash2::kB);
+    const int Bk = dfl_->block();
+    int P = n;
+    req_cycles = 0;
+    dfl_->gate_reset();
+    KfDual pol;
+    long cyc_mtp = 0;
+    // the MTP head's pending history: c rows before P (hidden rows hsrc from h_row0), fed with the next MTP pass
+    int c = 1, h_row0 = last_chunk_row;
+    Buffer hsrc = q35_->hidden_rows();
+    auto park_h = [&] {  // the pending rows' hidden states aside (another request's passes reuse the model's)
+      if (c == 0 || hsrc.mtl != q35_->hidden_rows().mtl) return;
+      const size_t row = q35_->hidden_row_bytes();
+      if (!slot.park_h) slot.park_h = g.alloc(size_t(Qwen35::kMaxVerify) * row, "park_hidden");
+      auto ep = g.begin();
+      q35_->encode_copy(*ep, hsrc.view(size_t(h_row0) * row, size_t(c) * row), slot.park_h.view(0, size_t(c) * row));
+      ep->commit_and_wait();
+      hsrc = slot.park_h;
+      h_row0 = 0;
+    };
+    auto mtp_history = [&](Encoder& e) {  // the pending rows into the MTP head's caches
+      if (c > 0 && P - c >= 0) q35_->encode_mtp(e, s, P - c, c, P - c + 1, hsrc, h_row0, -1);
+      c = 0;
+    };
+    std::unique_ptr<Encoder> next_draft;  // DFlash2: the committed drafting half of the coming cycle
+    // DFlash2's drafting half from the anchor P, nothing in flight (the ring holds every row before P)
+    auto start_dfl = [&] {
+      if (P + Bk + Bk + Bk + 3 > s.cap && s.cap < s.limit) {
+        if (mtp_e) mtp_e->wait();
+        grow_kv(std::min(s.limit, P + Bk + Bk + Bk + 3), [] {});
+      }
+      if (P + Bk + Bk + 2 < s.cap) {
+        dfl_->gpu_state_reset(P);
+        next_draft = g.begin();
+        dfl_->encode_cycle_draft_gpu(*next_draft, s, d, P, sp);
+        next_draft->commit();
+      }
+    };
+    bool go = handle(s.tokens()[n]);
+    bool mtp_mode = false, fresh = true;  // fresh: the cycle's time includes a switch or a wait (not measured)
+    double t_last = now_ms();
+    int m = 0, a_last = 0;
+    bool dfl_tail = false;  // the last DFlash2 cycle committed its rows to the ring through a drafting half
+    if (go) {
+      auto e0 = g.begin();
+      mtp_history(*e0);  // the prompt's last row (the prefill's history stops before it)
+      e0->commit();
+      start_dfl();
+    }
+    while (go) {
+      if (!mtp_mode && !next_draft) {
+        // no KV room for DFlash2's rows after a turn (a cycle that runs out of room hands over to the MTP head itself):
+        // with no hidden row of P - 1 left for the head's first draft, the reply ends here, as the DFlash2 loop's
+        finish = "length";
+        res.context_full = true;
+        break;
+      }
+      const bool cyc_mtp_mode = mtp_mode;
+      if (!mtp_mode) {
+        const auto draft = std::move(next_draft);
+        auto e2 = g.begin();
+        dfl_->encode_cycle_verify(*e2, s, P, K, sp);
+        e2->commit();
+        if (P + Bk + Bk + Bk + 3 > s.cap && s.cap < s.limit) {
+          e2->wait();
+          reserve_kv(slot, std::min(s.limit, P + Bk + Bk + Bk + 3), true);
+        }
+        const bool turn = contended();
+        const bool room = P + Bk + Bk + Bk + 2 < s.cap;
+        // out of KV room for DFlash2's rows, the MTP head's (fewer) go on to the context's limit
+        const bool to_mtp = !turn && (pol.next() == 1 || !room);
+        if (to_mtp && !room) pol.set(1);
+        if (!turn && !to_mtp && room) {
+          next_draft = g.begin();
+          dfl_->encode_cycle_draft_gpu(*next_draft, s, d, P + Bk, sp);
+          next_draft->commit();
+        }
+        e2->wait();
+        dfl_->observe(draft->gpu_ms() + e2->gpu_ms());
+        const int a = dfl_->accepted();
+        a_last = a;
+        const int* tk = s.tokens();
+        m = 0;
+        while (m < a + 1) {
+          ++m;
+          if (!handle(tk[P + m])) {
+            go = false;
+            break;
+          }
+        }
+        q35_->commit_rows(s, m);
+        P += m;
+        d.ctx = P;
+        // the MTP head's history of the kept rows, queued before the next verify overwrites their hidden states
+        c = m;
+        hsrc = q35_->hidden_rows();
+        h_row0 = 0;
+        {
+          auto eh = g.begin();
+          mtp_history(*eh);
+          eh->commit();
+        }
+        dfl_tail = bool(next_draft);
+        if (!next_draft) {
+          // no drafting half behind this verify (a switch, a turn, no room): the kept rows go into the ring from the
+          // GPU state the acceptance wrote
+          auto ep = g.begin();
+          dfl_->encode_commit(*ep, d, -1);
+          if (m < a + 1) d.valid_lo = std::max(d.valid_lo, P - m + a + 1 - DFlash2::kWin);
+          ep->commit_and_wait();
+        }
+        if (to_mtp) {
+          // the MTP head's first draft reads the last kept row again (its history pass is rewritten, the same values)
+          c = 1;
+          hsrc = q35_->hidden_rows();
+          h_row0 = m - 1;
+          mtp_mode = true;
+        }
+      } else {
+        const int fit = s.limit - 3 - P;  // the most rows after tokens[P] that fit (as the MTP loop)
+        if (fit < 0) {
+          finish = "length";
+          res.context_full = true;
+          break;
+        }
+        const int dm = std::min(dual_depth_, fit);
+        if (P + dm + 2 >= s.cap) {
+          if (mtp_e) mtp_e->wait();
+          if (!grow_kv(std::min(s.limit, P + dm + 3), park_h)) {
+            finish = "length";
+            res.context_full = true;
+            break;
+          }
+        }
+        auto e2 = g.begin();
+        q35_->encode_mtp(*e2, s, P - c, c, P - c + 1, hsrc, h_row0, dm > 0 ? P + 1 : -1);
+        for (int k = 2; k <= dm; ++k)
+          q35_->encode_mtp(*e2, s, P + k - 2, 1, P + k - 1, q35_->mtp_post(), k == 2 ? c - 1 : 0, P + k, false);
+        dfl_->arm_verify(P);
+        q35_->encode_verify(*e2, s, P, dm + 1, sp, uint32_t(P));
+        dfl_->disarm();
+        e2->commit_and_wait();
+        const int* y = q35_->samples();
+        int* tk = s.tokens();
+        int a = 0;
+        while (a < dm && tk[P + 1 + a] == y[a]) ++a;
+        tk[P + a + 1] = y[a];
+        m = 0;
+        while (m < a + 1) {
+          ++m;
+          if (!handle(tk[P + m])) {
+            go = false;
+            break;
+          }
+        }
+        // the kept rows into DFlash2's ring, from this verify's captures
+        if (d.ctx != P) fatal("KFlash dual: ring at %d, anchor %d", d.ctx, P);
+        {
+          auto er = g.begin();
+          dfl_->encode_commit(*er, d, m);
+          er->commit();
+        }
+        q35_->commit_rows(s, m);
+        c = m;
+        h_row0 = 0;
+        hsrc = q35_->hidden_rows();
+        P += m;
+        ++cyc_mtp;
+        if (go && !contended() && pol.next() == 0) {
+          auto eh = g.begin();
+          mtp_history(*eh);
+          eh->commit();
+          start_dfl();
+          if (next_draft) {
+            mtp_mode = false;
+          } else {  // no KV room for DFlash2's rows: the head goes on, its first draft reading the last kept row again
+            pol.set(1);
+            c = 1;
+            hsrc = q35_->hidden_rows();
+            h_row0 = m - 1;
+          }
+        }
+      }
+      ++spec_cycles_;
+      ++req_cycles;
+      spec_accepted_ += m;
+      cycle_done(m);
+      const double t = now_ms();
+      if (!fresh) pol.add(cyc_mtp_mode ? 1 : 0, m, t - t_last);
+      fresh = mtp_mode != cyc_mtp_mode;  // the next cycle runs the other drafter: its time includes the switch
+      t_last = t;
+      if (go && contended()) {
+        if (mtp_mode) park_h();
+        yield_turn(res);
+        if (!mtp_mode) start_dfl();
+        fresh = true;
+        t_last = now_ms();
+      }
+    }
+    // finish: the MTP head's pending history, the ring's bookkeeping, then fold the tape into the recurrent state
+    auto e3 = g.begin();
+    mtp_history(*e3);
+    if (!mtp_mode && dfl_tail && m < a_last + 1) d.valid_lo = std::max(d.valid_lo, P - m + a_last + 1 - DFlash2::kWin);
+    q35_->encode_flush(*e3, s);
+    e3->commit_and_wait();
+    fed_until = P;
+    if (cyc_mtp > 0) logi("KFlash dual: %ld of %d cycles drafted by the MTP head", cyc_mtp, req_cycles);
   } else if (dfl_) {
     // DFlash2, double-buffered: each cycle's verify (8-row target forward with captures + on-GPU
     // acceptance) is committed, then right behind it the NEXT cycle's drafting half (ring commit of the
@@ -5470,14 +5754,14 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const 
       model_->save(*e, s, *ane_ck_, p);
     }
     model_->encode_prefill(*e, s, p, T, sp, 0, false);
-    if (spec_) q35_->encode_mtp_prefill(*e, s, p, T, 0);  // next tokens known up to t2[n]
+    if (mtp_hist_) q35_->encode_mtp_prefill(*e, s, p, T, 0);  // next tokens known up to t2[n]
     if (split) {
       wait_split(*e);
       if (!model_->ane_finish_chunk()) {
         e = g.begin();
         model_->restore(*e, s, *ane_ck_);
         model_->encode_prefill(*e, s, p, T, sp, 0, false);
-        if (spec_) q35_->encode_mtp_prefill(*e, s, p, T, 0);
+        if (mtp_hist_) q35_->encode_mtp_prefill(*e, s, p, T, 0);
         e->commit_and_wait();
       }
       e = g.begin();
@@ -5701,14 +5985,14 @@ DraftResult Engine::draft(const std::string& key, const std::string& after, cons
     }
     if (dfl_) dfl_->begin_prefill(p + T, p);
     model_->encode_prefill(*e, s, p, T, sp, 0, false);
-    if (spec_) q35_->encode_mtp_prefill(*e, s, p, T, 0);  // MTP history pairs: the next tokens are known up to ids[end]
+    if (mtp_hist_) q35_->encode_mtp_prefill(*e, s, p, T, 0);  // MTP history pairs: the next tokens are known up to ids[end]
     if (split) {
       wait_split(*e);
       if (!model_->ane_finish_chunk()) {
         e = g.begin();
         model_->restore(*e, s, *ane_ck_);
         model_->encode_prefill(*e, s, p, T, sp, 0, false);
-        if (spec_) q35_->encode_mtp_prefill(*e, s, p, T, 0);
+        if (mtp_hist_) q35_->encode_mtp_prefill(*e, s, p, T, 0);
         e->commit_and_wait();
       }
       e = g.begin();

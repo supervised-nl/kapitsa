@@ -790,6 +790,12 @@ class Engine {
   std::string kflash_source() const;
   std::vector<int> stop_ids_;  // the config's eos ids plus the tokenizer's eos token (chat turn end)
   bool spec_ = false;
+  // the MTP head's history is kept current (prefill and decode): with spec_, and with dual_
+  bool mtp_hist_ = false;
+  // KFlash dual drafting (NI_KFLASH_DUAL, default on): a chain MoE target with both a DFlash2 drafter and an MTP head
+  // drafts each cycle with the one whose recent cycles gave more tokens per ms (the MTP head at depth dual_depth_)
+  bool dual_ = false;
+  int dual_depth_ = 0;
   size_t budget_ = 0;    // GPU memory budget (bytes)
   // LoadPlan::prefill_narrow: Flash-Next Q2_0's 4096-row chunks only for a prefill that fills two of them. 32K gains
   // (fewer expert reads); a 4K prompt measured no gain, so it keeps the chunk it ran before (0: always the model's)

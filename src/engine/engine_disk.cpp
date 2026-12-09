@@ -450,14 +450,15 @@ void Engine::disk_start() {
   // one refused-version entry per slot (the store's write-behind skips a slot only while its own entry says so, #467)
   std::unique_ptr<Disk, DiskFree> d(new Disk(size_t(slots_.size())));
   d->quota = quota;
-  d->mtp = spec_;
+  d->mtp = mtp_hist_;
   d->min_pos = std::max(64, int(dc::env_num("NI_DISK_CACHE_MIN", 1024)));
   d->idle_ms = std::max(0.0, dc::env_num("NI_DISK_CACHE_IDLE_MS", 10000));
   d->retry_ms = std::max(0.0, dc::env_num("NI_DISK_CACHE_RETRY_MS", 60000));
   d->capture_max = std::min<uint64_t>(pcache::kGiB, dc::ram_bytes() / 32);
   const char* root = getenv("NI_DISK_CACHE_DIR");
   d->root = root && *root ? root : hub::home_dir() + "/prefix-cache";
-  const std::string mode = dfl_ ? "DFlash2 drafter (" + std::to_string(dfl_->bits()) + "-bit), its context ring"
+  const std::string mode = dfl_ ? "DFlash2 drafter (" + std::to_string(dfl_->bits()) + "-bit), its context ring" +
+                                     std::string(dual_ ? "; MTP head: its KV rows and gathered draft rows" : "")
                            : spec_ ? std::string("MTP head: its KV rows and gathered draft rows")
                                    : std::string("no drafter");
   d->about = "Kapitsa SSD prefix cache, state format " + std::to_string(dc::kStateFormat) +
