@@ -3559,8 +3559,9 @@ static void ollama_unit() {
     }
     check(has_tools && has_thinking, "ollama: clover-35b-a3b has tools and thinking");
   }
-  // any Qwen name has tools and thinking
-  for (const char* n : {"qwen4-32b", "qwen3.6-35b-a3b"}) {
+  // any Qwen name has tools and thinking, in any case: a model served from a local folder keeps the
+  // folder's own capitals (nace-ai--Qwen4-35B-A3B-MLX-4bit), and Ollama clients such as Nod hide a model without tools
+  for (const char* n : {"qwen4-32b", "qwen3.6-35b-a3b", "nace-ai--Qwen4-35B-A3B-MLX-4bit", "nace-ai/Qwen4-35B-A3B-MLX-4bit"}) {
     bool has_tools = false, has_thinking = false;
     const auto show = ollama_show_response(n, n);
     for (const auto& c : show["capabilities"]) {
@@ -3568,6 +3569,11 @@ static void ollama_unit() {
       if (c == "thinking") has_thinking = true;
     }
     check(has_tools && has_thinking, std::string("ollama: ") + n + " has tools and thinking");
+  }
+  // a capitalised Qwen folder name gets the qwen3 family too
+  {
+    const auto show = ollama_show_response("nace-ai--Qwen4-35B-A3B-MLX-4bit", "nace-ai--Qwen4-35B-A3B-MLX-4bit");
+    check(show["details"].value("family", "") == "qwen3", "ollama: capitalised Qwen folder name has the qwen3 family");
   }
   // qwen3.6-35b-a3b has vision
   {

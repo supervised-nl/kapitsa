@@ -4,6 +4,7 @@
 #include "api/chat_completions.h"
 #include "engine/tool_args.h"
 
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <ctime>
@@ -321,8 +322,16 @@ std::string OllamaGenerateStream::end(const ChatResult& res) {
   return dump(j) + "\n";
 }
 
+// The name checks below match lowercase: a model served from a local folder keeps the folder's capitals
+// (nace-ai--Qwen4-35B-A3B-MLX-4bit), and without this it lost its tools, so Ollama clients such as Nod hid it.
+static std::string lowered(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
 // Family from name (the catalog has no architecture field).
-static std::string model_family(const std::string& name) {
+static std::string model_family(const std::string& raw) {
+  const std::string name = lowered(raw);
   if (name.find("nemotron") != std::string::npos || name.find("dory") != std::string::npos) return "mamba2";
   if (name.find("flint") != std::string::npos) return "qwen3_moe";
   if (name.find("clover") != std::string::npos) return "qwen3_moe";
@@ -342,7 +351,8 @@ static ojson model_details(const std::string& name, const std::string& quant) {
 }
 
 // Capabilities: the ollama library and Open WebUI read these to decide whether to send tools / thinking / vision.
-static ojson model_capabilities(const std::string& name) {
+static ojson model_capabilities(const std::string& raw) {
+  const std::string name = lowered(raw);
   ojson caps = ojson::array({"completion"});
   if (name.find("qwen") != std::string::npos || name.find("flint") != std::string::npos ||
       name.find("clover") != std::string::npos || name.find("nemotron") != std::string::npos)
